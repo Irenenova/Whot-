@@ -1,0 +1,25 @@
+{
+  "id": "/",
+  "name": "Whot - Play Online",
+  "short_name": "Whot",
+  "description": "Play Nigerian Whot online with a friend or a bot.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f2eddf",
+  "theme_color": "#23583f",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
