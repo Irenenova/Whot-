@@ -1,7 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import confetti from "canvas-confetti";
 import { motion } from "motion/react";
 import { io } from "socket.io-client";
 import { SHAPES } from "../game/rules.js";
+import {
+  celebrateWinner,
+  clearActiveWinId,
+  getActiveWinId,
+  playVictoryOnce,
+} from "./celebration.js";
+import {
+  createSoundPlayer,
+  readSoundMuted,
+  saveSoundMuted,
+} from "./sound-effects.js";
 import { resolveTheme, THEME_STORAGE_KEY } from "./theme.js";
 
 const PLAYER_TOKEN_KEY = "whot-player-seat";
@@ -157,10 +169,15 @@ function CardFlight({
   targetRef,
   targetCardId,
   targetBackIndex,
+  soundPlayer,
   onComplete,
 }) {
   const [measuredTargetRect, setMeasuredTargetRect] = useState(null);
   const finishedRef = useRef(false);
+  useEffect(() => {
+    soundPlayer.play(step.type === "play" ? "play" : "draw");
+  }, [soundPlayer, step]);
+
   useLayoutEffect(() => {
     const root = targetRef?.current;
     if (step.type === "draw" && step.recipientIsYou && root) {
@@ -269,6 +286,7 @@ function measureZones(refs) {
 
 export default function App() {
   const [theme, setTheme] = useState(getInitialTheme);
+  const [muted, setMuted] = useState(readSoundMuted);
   const [roomCode, setRoomCode] = useState(readRoomCode);
   const [nickname, setNickname] = useState("");
   const [room, setRoom] = useState(null);
@@ -297,6 +315,11 @@ export default function App() {
   const calledShapeTimerRef = useRef(null);
   const animationSequenceRef = useRef(0);
   const previousAnimationRectsRef = useRef(null);
+  const soundPlayerRef = useRef(null);
+  if (!soundPlayerRef.current) {
+    soundPlayerRef.current = createSoundPlayer();
+    soundPlayerRef.current.setMuted(muted);
+  }
   const zoneRefs = {
     ownHand: useRef(null),
     opponentHand: useRef(null),
@@ -325,6 +348,27 @@ export default function App() {
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute("content", theme === "dark" ? "#1b201a" : "#f2eddf");
   }, [theme]);
+
+  useEffect(() => {
+    if (!room?.roomCode || room.status === "left") {
+      return;
+    }
+
+    const playerId = tokenRef.current?.playerId;
+    if (!room.winnerNickname) {
+      clearActiveWinId(room.roomCode, playerId);
+      return;
+    }
+    if (room.hand.length !== 0 || !playerId) {
+      return;
+    }
+
+    const winId = getActiveWinId(room.roomCode, playerId);
+    const reducedMotion =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    playVictoryOnce(winId, { soundPlayer: soundPlayerRef.current });
+    celebrateWinner(winId, { reducedMotion, launchConfetti: confetti });
+  }, [room?.roomCode, room?.status, room?.winnerNickname, room?.hand.length]);
 
   useEffect(() => {
     const socket = socketRef.current;
@@ -542,6 +586,19 @@ export default function App() {
     }
   }
 
+  function toggleMute() {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    soundPlayerRef.current.setMuted(nextMuted);
+    if (!saveSoundMuted(nextMuted)) {
+      setError("Sound setting changed, but this browser could not save the preference.");
+    }
+  }
+
+  function unlockSound() {
+    soundPlayerRef.current.unlock();
+  }
+
   async function enterRoom(eventName) {
     setError("");
     setBusy(true);
@@ -593,6 +650,7 @@ export default function App() {
       await emitRequest(socketRef.current, "room:leave", {
         roomCode: room?.roomCode,
       });
+      clearActiveWinId(room?.roomCode, tokenRef.current?.playerId);
       clearPlayerToken();
       allowRestoreRef.current = false;
       setRoom(null);
@@ -750,10 +808,13 @@ export default function App() {
 
   if (restoring && !room) {
     return (
-      <main className="page-shell centered">
+      <main className="page-shell centered" onClickCapture={unlockSound}>
         <header className="site-header">
           <Brand />
-          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          <div className="header-actions">
+            <SoundToggle muted={muted} onToggle={toggleMute} />
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          </div>
         </header>
         <p className="loading-message">Restoring your seat...</p>
         {error && <p className="error-message">{error}</p>}
@@ -762,7 +823,7 @@ export default function App() {
   }
 
   return (
-    <main className="page-shell">
+    <main className="page-shell" onClickCapture={unlockSound}>
       <header className="site-header">
         <Brand />
         <div className="header-actions">
@@ -776,6 +837,7 @@ export default function App() {
               Leave room
             </button>
           )}
+          <SoundToggle muted={muted} onToggle={toggleMute} />
           <ThemeToggle theme={theme} onToggle={toggleTheme} />
         </div>
       </header>
@@ -1129,6 +1191,7 @@ export default function App() {
           targetRef={flightTargetRef}
           targetCardId={flightTargetCardId}
           targetBackIndex={flightTargetBackIndex}
+          soundPlayer={soundPlayerRef.current}
           onComplete={finishAnimationStep}
         />
       )}
@@ -1167,6 +1230,31 @@ function ThemeToggle({ theme, onToggle }) {
         </svg>
       )}
       <span>{theme === "dark" ? "Light" : "Dark"}</span>
+    </button>
+  );
+}
+
+function SoundToggle({ muted, onToggle }) {
+  const label = muted ? "Unmute sound" : "Mute sound";
+  return (
+    <button
+      className="theme-toggle sound-toggle"
+      type="button"
+      onClick={onToggle}
+      aria-label={label}
+      title={label}
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 10v4h4l5 4V6l-5 4H4Z" />
+        {muted ? (
+          <path d="m17 9 5 6m0-6-5 6" />
+        ) : (
+          <>
+            <path d="M16 9a5 5 0 0 1 0 6" />
+            <path d="M18.5 6.5a9 9 0 0 1 0 11" />
+          </>
+        )}
+      </svg>
     </button>
   );
 }

@@ -895,6 +895,13 @@ h1 span {
   touch-action: manipulation;
 }
 
+.sound-toggle {
+  width: 40px;
+  min-width: 40px;
+  flex: 0 0 40px;
+  padding: 0;
+}
+
 .theme-toggle:hover {
   background: #e8e4d7;
 }
