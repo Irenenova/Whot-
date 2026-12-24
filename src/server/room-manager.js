@@ -29,16 +29,14 @@ export class RoomManager {
     createId = randomUUID,
     createCode = makeRoomCode,
     chooseWinMessage = () => WIN_MESSAGES[randomInt(WIN_MESSAGES.length)],
-    schedule = setTimeout,
-    cancel = clearTimeout,
+    now = Date.now,
   } = {}) {
     this.rooms = new Map();
     this.emptyRoomTtl = emptyRoomTtl;
     this.createId = createId;
     this.createCode = createCode;
     this.chooseWinMessage = chooseWinMessage;
-    this.schedule = schedule;
-    this.cancel = cancel;
+    this.now = now;
   }
 
   createRoom(nickname, socketId) {
@@ -69,8 +67,10 @@ export class RoomManager {
       winMessage: null,
       leftPlayerNickname: null,
       animationLockUntil: 0,
-      botThinking: false,
-      expiryTimer: null,
+      botDueAt: null,
+      botThinkingAt: null,
+      emptyRoomExpiresAt: null,
+      revision: 0,
     };
 
     this.rooms.set(code, room);
@@ -237,6 +237,8 @@ export class RoomManager {
     } else {
       room.game = drawCard(room.game, bot.id);
     }
+    room.botDueAt = null;
+    room.botThinkingAt = null;
     this.recordGameAnnouncements(room, bot, cardsBefore);
     return room;
   }
@@ -252,6 +254,8 @@ export class RoomManager {
       room.rematchVotes.clear();
       room.lastCardAnnouncement = null;
       room.winMessage = null;
+      room.botDueAt = null;
+      room.botThinkingAt = null;
     }
     return room;
   }
@@ -264,16 +268,30 @@ export class RoomManager {
       if (!player) {
         continue;
       }
-
-      player.socketId = null;
-      player.connected = false;
-      if (!hasConnectedHumanPlayers(room)) {
-        this.scheduleExpiry(room);
-      }
-      return room;
+      return this.disconnectPlayer(room.code, player.id, socketId);
     }
 
     return null;
+  }
+
+  disconnectPlayer(roomCode, playerId, socketId) {
+    const room = this.getRoom(roomCode);
+    const player = room?.players.find(
+      (roomPlayer) =>
+        roomPlayer.id === playerId &&
+        roomPlayer.socketId === socketId &&
+        !roomPlayer.exited,
+    );
+    if (!player) {
+      return null;
+    }
+
+    player.socketId = null;
+    player.connected = false;
+    if (!hasConnectedHumanPlayers(room)) {
+      this.scheduleExpiry(room);
+    }
+    return room;
   }
 
   getSnapshot(room, viewerId) {
@@ -287,6 +305,7 @@ export class RoomManager {
     const game = room.game;
     const currentPlayerId =
       game && game.players[game.currentPlayerIndex].id;
+    const now = this.now();
 
     return {
       roomCode: room.code,
@@ -311,15 +330,28 @@ export class RoomManager {
         : null,
       marketCount: game?.drawPile.length ?? 0,
       yourTurn: currentPlayerId === viewerId,
+      botDueAt: room.botDueAt,
+      botThinkingAt: room.botThinkingAt,
+      botMoveMsRemaining:
+        room.botDueAt === null ? null : Math.max(0, room.botDueAt - now),
+      botThinkingMsRemaining:
+        room.botThinkingAt === null
+          ? null
+          : Math.max(0, room.botThinkingAt - now),
       rematchVotes: room.rematchVotes.size,
       youRequestedRematch: room.rematchVotes.has(viewerId),
       winnerNickname:
         room.players.find((player) => player.id === game?.winnerId)?.nickname ?? null,
       winMessage: room.winMessage,
-      botThinking: Boolean(room.botThinking),
+      botThinking: Boolean(
+        room.botDueAt !== null &&
+          room.botThinkingAt !== null &&
+          now >= room.botThinkingAt &&
+          now < room.botDueAt,
+      ),
       animationMsRemaining: Math.max(
         0,
-        room.animationLockUntil - Date.now(),
+        room.animationLockUntil - now,
       ),
       lastCardAnnouncement: room.lastCardAnnouncement
         ? { ...room.lastCardAnnouncement }
@@ -341,14 +373,20 @@ export class RoomManager {
   }
 
   getRoom(roomCode) {
-    return this.rooms.get(normalizeRoomCode(roomCode)) ?? null;
+    const room = this.rooms.get(normalizeRoomCode(roomCode));
+    if (room?.emptyRoomExpiresAt && room.emptyRoomExpiresAt <= this.now()) {
+      this.rooms.delete(room.code);
+      return null;
+    }
+    return room ?? null;
   }
 
   dispose() {
-    for (const room of this.rooms.values()) {
-      this.clearExpiry(room);
-    }
     this.rooms.clear();
+  }
+
+  mutate(roomCode, action) {
+    return action(this, this.getRoom(roomCode));
   }
 
   makePlayer(nickname, socketId) {
@@ -385,7 +423,7 @@ export class RoomManager {
 
   assertAnimationFinished(room, player) {
     if (
-      Date.now() < room.animationLockUntil &&
+      this.now() < room.animationLockUntil &&
       room.game.players[room.game.currentPlayerIndex].id === player.id
     ) {
       throw new RoomError("MOVE_ANIMATING", "Wait for the cards to finish moving.");
@@ -413,20 +451,11 @@ export class RoomManager {
   }
 
   scheduleExpiry(room) {
-    this.clearExpiry(room);
-    room.expiryTimer = this.schedule(() => {
-      if (!hasConnectedHumanPlayers(room)) {
-        this.rooms.delete(room.code);
-      }
-      room.expiryTimer = null;
-    }, this.emptyRoomTtl);
+    room.emptyRoomExpiresAt = this.now() + this.emptyRoomTtl;
   }
 
   clearExpiry(room) {
-    if (room.expiryTimer !== null) {
-      this.cancel(room.expiryTimer);
-      room.expiryTimer = null;
-    }
+    room.emptyRoomExpiresAt = null;
   }
 }
 

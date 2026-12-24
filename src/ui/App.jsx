@@ -288,6 +288,9 @@ export default function App() {
   const tokenRef = useRef(null);
   const allowRestoreRef = useRef(false);
   const restoreInFlightRef = useRef(false);
+  const botThinkingTimerRef = useRef(null);
+  const botMoveTimerRef = useRef(null);
+  const botRequestInFlightRef = useRef({ thinking: false, move: false });
   const lastAnnouncementIdRef = useRef(null);
   const lastNoticeTimerRef = useRef(null);
   const animationWaitTimerRef = useRef(null);
@@ -304,7 +307,16 @@ export default function App() {
   const isAnimating = Boolean(moveAnimation);
 
   if (!socketRef.current) {
-    socketRef.current = io({ autoConnect: false });
+    socketRef.current = io({
+      autoConnect: false,
+      path:
+        import.meta.env.VITE_SOCKET_PATH ??
+        (import.meta.env.DEV ? "/socket.io" : "/api/socket-io/socket.io"),
+      transports: ["websocket"],
+      reconnection: true,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
+    });
   }
 
   useEffect(() => {
@@ -324,12 +336,62 @@ export default function App() {
     tokenRef.current = shouldRestore ? savedToken : null;
     allowRestoreRef.current = Boolean(shouldRestore);
 
+    const clearBotTimers = () => {
+      window.clearTimeout(botThinkingTimerRef.current);
+      window.clearTimeout(botMoveTimerRef.current);
+    };
+    const sendBotMove = (code) => {
+      if (!socket.connected || botRequestInFlightRef.current.move) {
+        return;
+      }
+
+      botRequestInFlightRef.current.move = true;
+      socket.timeout(8000).emit("game:bot-move", { roomCode: code }, (error, response) => {
+        botRequestInFlightRef.current.move = false;
+        if ((error || !response?.ok) && socket.connected) {
+          window.clearTimeout(botMoveTimerRef.current);
+          botMoveTimerRef.current = window.setTimeout(
+            () => sendBotMove(code),
+            1000,
+          );
+        }
+      });
+    };
+    const scheduleBotActions = (nextRoom) => {
+      clearBotTimers();
+      const moveDelay = nextRoom.botMoveMsRemaining;
+      if (
+        nextRoom.status !== "playing" ||
+        !Number.isFinite(moveDelay)
+      ) {
+        return;
+      }
+
+      if (
+        !nextRoom.botThinking &&
+        moveDelay > 0 &&
+        Number.isFinite(nextRoom.botThinkingMsRemaining)
+      ) {
+        botThinkingTimerRef.current = window.setTimeout(
+          () => setBotThinking(true),
+          Math.max(0, nextRoom.botThinkingMsRemaining),
+        );
+      }
+      botMoveTimerRef.current = window.setTimeout(
+        () => sendBotMove(nextRoom.roomCode),
+        Math.max(0, moveDelay),
+      );
+    };
     const onState = (nextRoom) => {
-      previousAnimationRectsRef.current = measureZones(zoneRefs);
+      const animationRects = nextRoom.move?.steps?.length
+        ? measureZones(zoneRefs)
+        : null;
+      previousAnimationRectsRef.current = animationRects;
       setRoom(nextRoom);
       setRoomCode(nextRoom.roomCode);
       setError("");
       setBotThinking(nextRoom.botThinking);
+      scheduleBotActions(nextRoom);
       window.clearTimeout(animationWaitTimerRef.current);
       if (nextRoom.animationMsRemaining > 0) {
         setAnimationWait(true);
@@ -363,28 +425,29 @@ export default function App() {
           4500,
         );
       }
-    };
-    const onMove = (event) => {
-      if (!event?.steps?.length) {
-        return;
+      if (nextRoom.move?.steps?.length) {
+        const drawnCardIds = nextRoom.move.steps
+          .filter(
+            (step) =>
+              step.type === "draw" && step.recipientIsYou && step.card,
+          )
+          .map((step) => step.card.id);
+        setHiddenDrawnIds(new Set(drawnCardIds));
+        setHiddenOpponentBacks(
+          nextRoom.move.steps.filter(
+            (step) => step.type === "draw" && !step.recipientIsYou,
+          ).length,
+        );
+        setCalledShapeNotice(null);
+        setBotThinking(false);
+        setMoveAnimation({
+          id: ++animationSequenceRef.current,
+          steps: nextRoom.move.steps,
+          index: 0,
+          rects: animationRects,
+        });
       }
-      const drawnCardIds = event.steps
-        .filter((step) => step.type === "draw" && step.recipientIsYou && step.card)
-        .map((step) => step.card.id);
-      setHiddenDrawnIds(new Set(drawnCardIds));
-      setHiddenOpponentBacks(
-        event.steps.filter((step) => step.type === "draw" && !step.recipientIsYou).length,
-      );
-      setCalledShapeNotice(null);
-      setBotThinking(false);
-      setMoveAnimation({
-        id: ++animationSequenceRef.current,
-        steps: event.steps,
-        index: 0,
-        rects: previousAnimationRectsRef.current,
-      });
     };
-    const onBotThinking = () => setBotThinking(true);
     const onConnect = () => {
       setError("");
       if (
@@ -420,6 +483,8 @@ export default function App() {
       setError(roomError?.message || "The game ran into a problem. Please try again.");
     };
     const onDisconnect = () => {
+      clearBotTimers();
+      botRequestInFlightRef.current = { thinking: false, move: false };
       setMoveAnimation(null);
       setHiddenDrawnIds(new Set());
       setHiddenOpponentBacks(0);
@@ -432,8 +497,6 @@ export default function App() {
     };
 
     socket.on("room:state", onState);
-    socket.on("room:move", onMove);
-    socket.on("room:bot-thinking", onBotThinking);
     socket.on("connect", onConnect);
     socket.on("connect_error", onConnectError);
     socket.on("disconnect", onDisconnect);
@@ -446,13 +509,12 @@ export default function App() {
 
     return () => {
       socket.off("room:state", onState);
-      socket.off("room:move", onMove);
-      socket.off("room:bot-thinking", onBotThinking);
       socket.off("connect", onConnect);
       socket.off("connect_error", onConnectError);
       socket.off("disconnect", onDisconnect);
       socket.off("room:error", onRoomError);
       socket.disconnect();
+      clearBotTimers();
       window.clearTimeout(lastNoticeTimerRef.current);
       window.clearTimeout(calledShapeTimerRef.current);
       window.clearTimeout(animationWaitTimerRef.current);

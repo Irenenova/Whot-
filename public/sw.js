@@ -39,6 +39,8 @@ self.addEventListener("fetch", (event) => {
     url.origin !== self.location.origin ||
     url.pathname === "/socket.io" ||
     url.pathname.startsWith("/socket.io/") ||
+    url.pathname === "/api" ||
+    url.pathname.startsWith("/api/") ||
     url.pathname === "/health"
   ) {
     return;

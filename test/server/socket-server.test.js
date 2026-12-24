@@ -42,10 +42,15 @@ function nextRoomMove(socket) {
       () => reject(new Error("Room move event timed out.")),
       4000,
     );
-    socket.once("room:move", (move) => {
+    const onState = (state) => {
+      if (!state.move?.steps?.length) {
+        return;
+      }
       clearTimeout(timer);
-      resolve(move);
-    });
+      socket.off("room:state", onState);
+      resolve(state.move);
+    };
+    socket.on("room:state", onState);
   });
 }
 
@@ -56,28 +61,18 @@ function nextRoomMoves(socket, count) {
       () => reject(new Error("Room move events timed out.")),
       5000,
     );
-    const onMove = (move) => {
-      moves.push(move);
+    const onState = (state) => {
+      if (!state.move?.steps?.length) {
+        return;
+      }
+      moves.push(state.move);
       if (moves.length === count) {
         clearTimeout(timer);
-        socket.off("room:move", onMove);
+        socket.off("room:state", onState);
         resolve(moves);
       }
     };
-    socket.on("room:move", onMove);
-  });
-}
-
-function nextBotThinking(socket) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("Bot thinking event timed out.")),
-      3500,
-    );
-    socket.once("room:bot-thinking", () => {
-      clearTimeout(timer);
-      resolve();
-    });
+    socket.on("room:state", onState);
   });
 }
 
@@ -210,7 +205,11 @@ test("socket events create, join, reconnect, and publish private room states", a
     const replacement = await connect(url);
     clients.push(replacement);
     let replayedMoves = 0;
-    replacement.on("room:move", () => { replayedMoves += 1; });
+    replacement.on("room:state", (state) => {
+      if (state.move?.steps?.length) {
+        replayedMoves += 1;
+      }
+    });
     const firstResumedStatePromise = nextRoomState(first);
     const replacementResumedStatePromise = nextRoomState(replacement);
     const reconnected = await emitWithAck(replacement, "room:reconnect", {
@@ -283,18 +282,31 @@ test("a bot room starts immediately and the bot responds after a natural delay",
     assert.equal(initialState.hand.length, 6);
     assert.equal("hand" in initialState.players[1], false);
 
-    const botResponseStates = nextRoomStates(client, 2);
-    const botMoves = nextRoomMoves(client, 2);
-    const thinkingPromise = nextBotThinking(client);
+    const humanDrawStatePromise = nextRoomState(client);
+    const movesPromise = nextRoomMoves(client, 2);
     const turnStartedAt = Date.now();
     await emitWithAck(client, "game:draw", { roomCode: created.roomCode });
-    const states = await botResponseStates;
-    const moves = await botMoves;
-    await thinkingPromise;
+    const humanDrawState = await humanDrawStatePromise;
+    const botResponseStates = nextRoomStates(client, 1);
+    const moveAction = new Promise((resolve) => {
+      setTimeout(
+        () =>
+          resolve(
+            emitWithAck(client, "game:bot-move", {
+              roomCode: created.roomCode,
+            }),
+          ),
+        humanDrawState.botMoveMsRemaining,
+      );
+    });
+    const [states, moves] = await Promise.all([
+      botResponseStates,
+      movesPromise,
+      moveAction,
+    ]);
     const elapsed = Date.now() - turnStartedAt;
-    assert.equal(states[0].yourTurn, false);
-    assert.equal(states[1].players[1].isBot, true);
-    assert.notEqual(states[1].players[1].cardCount, 6);
+    assert.equal(states[0].players[1].isBot, true);
+    assert.notEqual(states[0].players[1].cardCount, 6);
     for (const step of moves[1].steps) {
       if (step.type === "draw") {
         assert.equal(step.recipientIsYou, false);

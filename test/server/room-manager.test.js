@@ -78,45 +78,34 @@ test("a disconnected opponent pauses the game and reconnecting resumes it", () =
 });
 
 test("fully disconnected rooms are removed after the ten-minute retention period", () => {
-  let expire;
-  let scheduledDelay;
+  let now = 1_000;
   const manager = makeManager({
-    schedule: (callback, delay) => {
-      expire = callback;
-      scheduledDelay = delay;
-      return "expiry-timer";
-    },
-    cancel: () => {},
+    now: () => now,
   });
   const { room } = manager.createRoom("Ada", "socket-a");
 
   manager.disconnectSocket("socket-a");
-  assert.equal(scheduledDelay, 10 * 60 * 1000);
+  assert.equal(room.emptyRoomExpiresAt, now + 10 * 60 * 1000);
   assert.equal(manager.getRoom(room.code), room);
 
-  expire();
+  now += 10 * 60 * 1000;
   assert.equal(manager.getRoom(room.code), null);
 });
 
 test("reconnecting before expiry clears the pending room deletion", () => {
-  let expire;
-  let cancelCount = 0;
+  let now = 1_000;
   const manager = makeManager({
-    schedule: (callback) => {
-      expire = callback;
-      return "expiry-timer";
-    },
-    cancel: () => {
-      cancelCount += 1;
-    },
+    now: () => now,
   });
   const { room, playerId } = manager.createRoom("Ada", "socket-a");
 
   manager.disconnectSocket("socket-a");
+  const expiresAt = room.emptyRoomExpiresAt;
+  now += 1;
   manager.reconnectRoom(room.code, playerId, "socket-a-new");
-  expire();
 
-  assert.equal(cancelCount, 1);
+  assert.equal(room.emptyRoomExpiresAt, null);
+  now = expiresAt + 1;
   assert.equal(manager.getRoom(room.code), room);
 });
 
@@ -195,18 +184,14 @@ test("a bot accepts a rematch automatically", () => {
 });
 
 test("a bot room is still removed after its human player leaves", () => {
-  let expire;
+  let now = 1_000;
   const manager = makeManager({
-    schedule: (callback) => {
-      expire = callback;
-      return "expiry-timer";
-    },
-    cancel: () => {},
+    now: () => now,
   });
   const { room } = manager.createBotRoom("Ada", "socket-a");
 
   manager.disconnectSocket("socket-a");
-  expire();
+  now += 10 * 60 * 1000;
 
   assert.equal(manager.getRoom(room.code), null);
 });

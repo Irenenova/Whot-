@@ -13,10 +13,7 @@ export function createWhotServer({
 } = {}) {
   const app = express();
   const httpServer = createServer(app);
-  const io = new Server(httpServer, {
-    cors: { origin: clientOrigin || true },
-  });
-  const botTimers = new Map();
+  const io = attachWhotSocketServer({ httpServer, roomManager, clientOrigin });
 
   app.get("/health", (_request, response) => {
     response.json({ status: "ok" });
@@ -50,151 +47,12 @@ export function createWhotServer({
     });
   }
 
-  function clearBotTimer(roomCode) {
-    const timer = botTimers.get(roomCode);
-    if (timer) {
-      clearTimeout(timer);
-      botTimers.delete(roomCode);
-    }
-    const room = roomManager.getRoom(roomCode);
-    if (room) {
-      room.botThinking = false;
-    }
-  }
-
-  function publishRoom(room, move) {
-    if (room.status !== "playing" || room.game.winnerId) {
-      clearBotTimer(room.code);
-    }
-    if (move?.steps.length) {
-      room.animationLockUntil = Date.now() + move.steps.length * 600 + 80;
-    }
-    emitRoomState(io.sockets, room, roomManager);
-    if (move?.steps.length) {
-      emitRoomMove(io.sockets, room, move);
-    }
-    scheduleBotTurn(room);
-  }
-
-  function scheduleBotTurn(room) {
-    const bot = room?.players.find((player) => player.isBot);
-    if (
-      !bot ||
-      room.status !== "playing" ||
-      room.game.winnerId ||
-      room.players.some((player) => !player.connected) ||
-      room.game.players[room.game.currentPlayerIndex].id !== bot.id ||
-      botTimers.has(room.code)
-    ) {
-      return;
-    }
-
-    const delay = Math.max(randomInt(0, 2001), room.animationLockUntil - Date.now());
-    const timer = setTimeout(() => {
-      const currentRoom = roomManager.getRoom(room.code);
-      if (!currentRoom || currentRoom.status !== "playing") {
-        botTimers.delete(room.code);
-        return;
-      }
-
-      currentRoom.botThinking = true;
-      for (const player of currentRoom.players) {
-        if (!player.isBot && player.connected && player.socketId) {
-          io.to(player.socketId).emit("room:bot-thinking");
-        }
-      }
-
-      const moveTimer = setTimeout(() => {
-        botTimers.delete(room.code);
-        currentRoom.botThinking = false;
-        const before = captureAnimationState(currentRoom);
-        const bot = currentRoom.players.find((player) => player.isBot);
-        try {
-          const updatedRoom = roomManager.playBotTurn(room.code);
-          if (updatedRoom) {
-            const move = describeMove(updatedRoom, before, bot?.id, "play");
-            publishRoom(updatedRoom, move);
-          }
-        } catch (error) {
-          console.error("Bot turn failed:", error);
-          for (const player of currentRoom.players) {
-            if (player.connected && player.socketId) {
-              io.to(player.socketId).emit("room:error", {
-                code: "BOT_MOVE_FAILED",
-                message: "The bot could not complete its turn. Please try again.",
-              });
-            }
-          }
-        }
-      }, 1000);
-      botTimers.set(room.code, moveTimer);
-    }, delay);
-    botTimers.set(room.code, timer);
-  }
-
-  io.on("connection", (socket) => {
-    registerRoomEvent(socket, roomManager, publishRoom, "room:create", (payload) =>
-      roomManager.createRoom(payload?.nickname, socket.id),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "room:create-bot", (payload) =>
-      roomManager.createBotRoom(payload?.nickname, socket.id),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "room:join", (payload) =>
-      roomManager.joinRoom(payload?.roomCode, payload?.nickname, socket.id),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "room:reconnect", (payload) =>
-      roomManager.reconnectRoom(
-        payload?.roomCode,
-        payload?.playerId,
-        socket.id,
-      ),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "room:leave", (payload) =>
-      roomManager.leaveRoom(payload?.roomCode, socket.id),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "game:play", (payload) =>
-      withMove(roomManager, socket.id, payload, "play", () =>
-        roomManager.playCard(
-          payload?.roomCode,
-          socket.id,
-          payload?.cardId,
-          payload?.declaredShape,
-        ),
-      ),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "game:draw", (payload) =>
-      withMove(roomManager, socket.id, payload, "draw", () =>
-        roomManager.drawCard(payload?.roomCode, socket.id),
-      ),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "game:take-penalty", (payload) =>
-      withMove(roomManager, socket.id, payload, "draw", () =>
-        roomManager.takePenalty(payload?.roomCode, socket.id),
-      ),
-    );
-    registerRoomEvent(socket, roomManager, publishRoom, "game:rematch", (payload) => ({
-      room: roomManager.requestRematch(payload?.roomCode, socket.id),
-    }));
-
-    socket.on("disconnect", () => {
-      const room = roomManager.disconnectSocket(socket.id);
-      if (room) {
-        clearBotTimer(room.code);
-        publishRoom(room);
-      }
-    });
-  });
-
   return {
     app,
     httpServer,
     io,
     roomManager,
     close() {
-      for (const timer of botTimers.values()) {
-        clearTimeout(timer);
-      }
-      botTimers.clear();
       roomManager.dispose();
       return new Promise((resolve, reject) => {
         io.close((error) => (error ? reject(error) : resolve()));
@@ -203,55 +61,228 @@ export function createWhotServer({
   };
 }
 
-function registerRoomEvent(socket, roomManager, publishRoom, eventName, action) {
-  socket.on(eventName, (payload, acknowledge) => {
-    try {
-      const result = action(payload);
-      if (typeof acknowledge === "function") {
-        acknowledge({
-          ok: true,
-          ...(result.room ? { roomCode: result.room.code } : {}),
-          ...(result.playerId ? { playerId: result.playerId } : {}),
+export function attachWhotSocketServer({
+  httpServer,
+  roomManager = new RoomManager(),
+  clientOrigin = process.env.CLIENT_ORIGIN,
+  adapter,
+  socketOptions = {},
+}) {
+  const io = new Server(httpServer, {
+    cors: { origin: clientOrigin || true },
+    ...socketOptions,
+  });
+  if (adapter) {
+    io.adapter(adapter);
+  }
+
+  io.on("connection", (socket) => {
+    registerRoomEvent(io, socket, roomManager, "room:create", (payload) =>
+      roomManager.createRoom(payload?.nickname, socket.id),
+    );
+    registerRoomEvent(io, socket, roomManager, "room:create-bot", (payload) =>
+      roomManager.createBotRoom(payload?.nickname, socket.id),
+    );
+    registerRoomEvent(io, socket, roomManager, "room:join", (payload) =>
+      roomManager.mutate(payload?.roomCode, (manager) => {
+        const result = manager.joinRoom(
+          payload?.roomCode,
+          payload?.nickname,
+          socket.id,
+        );
+        prepareRoom(result.room);
+        return result;
+      }),
+    );
+    registerRoomEvent(io, socket, roomManager, "room:reconnect", (payload) =>
+      roomManager.mutate(payload?.roomCode, (manager) => {
+        const result = manager.reconnectRoom(
+          payload?.roomCode,
+          payload?.playerId,
+          socket.id,
+        );
+        prepareRoom(result.room);
+        return result;
+      }),
+    );
+    registerRoomEvent(io, socket, roomManager, "room:leave", (payload) =>
+      roomManager.mutate(payload?.roomCode, (manager) => {
+        const result = manager.leaveRoom(payload?.roomCode, socket.id);
+        const room = manager.getRoom(payload?.roomCode);
+        if (room) {
+          prepareRoom(room);
+        }
+        return { ...result, room };
+      }),
+    );
+    registerRoomEvent(io, socket, roomManager, "game:play", (payload) =>
+      withMove(roomManager, payload, socket.id, "play", (manager) =>
+        manager.playCard(
+          payload?.roomCode,
+          socket.id,
+          payload?.cardId,
+          payload?.declaredShape,
+        ),
+      ),
+    );
+    registerRoomEvent(io, socket, roomManager, "game:draw", (payload) =>
+      withMove(roomManager, payload, socket.id, "draw", (manager) =>
+        manager.drawCard(payload?.roomCode, socket.id),
+      ),
+    );
+    registerRoomEvent(io, socket, roomManager, "game:take-penalty", (payload) =>
+      withMove(roomManager, payload, socket.id, "draw", (manager) =>
+        manager.takePenalty(payload?.roomCode, socket.id),
+      ),
+    );
+    registerRoomEvent(io, socket, roomManager, "game:rematch", (payload) =>
+      roomManager.mutate(payload?.roomCode, (manager) => {
+        const room = manager.requestRematch(payload?.roomCode, socket.id);
+        prepareRoom(room);
+        return { room };
+      }),
+    );
+    registerRoomEvent(io, socket, roomManager, "game:bot-move", (payload) =>
+      roomManager.mutate(payload?.roomCode, (manager) => {
+        const room = manager.getRoom(payload?.roomCode);
+        if (!room || !room.botDueAt || Date.now() < room.botDueAt) {
+          return { changed: false };
+        }
+        const before = captureAnimationState(room);
+        const bot = room.players.find((player) => player.isBot);
+        const updatedRoom = manager.playBotTurn(payload?.roomCode);
+        if (!updatedRoom) {
+          return { changed: false };
+        }
+        const move = describeMove(updatedRoom, before, bot?.id, "play");
+        prepareRoom(updatedRoom, move);
+        return { room: updatedRoom, move };
+      }),
+    );
+
+    socket.on("disconnect", () => {
+      const { roomCode, playerId } = socket.data;
+      if (!roomCode || !playerId) {
+        return;
+      }
+
+      Promise.resolve(
+        roomManager.disconnectPlayer(roomCode, playerId, socket.id),
+      )
+        .then((result) => {
+          const room = result?.room ?? (result?.players ? result : null);
+          if (room) {
+            prepareRoom(room);
+            publishRoom(io, roomManager, room);
+          }
+        })
+        .catch((error) => {
+          if (
+            !(error instanceof RoomError) ||
+            error.code !== "ROOM_NOT_FOUND"
+          ) {
+            console.error("Could not save the disconnected player seat:", error);
+          }
         });
-      }
-      if (result.replacedSocketId && result.replacedSocketId !== socket.id) {
-        socket.nsp.sockets.get(result.replacedSocketId)?.disconnect(true);
-      }
-      if (result.room) {
-        publishRoom(result.room, result.move);
-      }
-    } catch (error) {
-      const expectedError = error instanceof RoomError;
-      if (!expectedError) {
-        console.error("Unexpected room event error:", error);
-      }
-      const response = {
-        ok: false,
-        error: {
-          code: expectedError ? error.code : "INTERNAL_ERROR",
-          message: expectedError
-            ? error.message
-            : "Something went wrong. Please try again.",
-        },
-      };
-      if (typeof acknowledge === "function") {
-        acknowledge(response);
-      } else {
-        socket.emit("room:error", response.error);
-      }
-    }
+    });
+  });
+
+  return io;
+}
+
+function registerRoomEvent(io, socket, roomManager, eventName, action) {
+  socket.on(eventName, (payload, acknowledge) => {
+    Promise.resolve()
+      .then(() => action(payload))
+      .then((result) => {
+        if (eventName === "room:leave") {
+          socket.data.roomCode = null;
+          socket.data.playerId = null;
+        } else if (result?.playerId && result.room) {
+          socket.data.roomCode = result.room.code;
+          socket.data.playerId = result.playerId;
+        }
+
+        if (typeof acknowledge === "function") {
+          acknowledge({
+            ok: true,
+            ...(result?.room?.code ? { roomCode: result.room.code } : {}),
+            ...(result?.playerId ? { playerId: result.playerId } : {}),
+          });
+        }
+
+        if (
+          result?.replacedSocketId &&
+          result.replacedSocketId !== socket.id
+        ) {
+          io.in(result.replacedSocketId).disconnectSockets(true);
+        }
+        if (result?.room) {
+          publishRoom(io, roomManager, result.room, result.move);
+        }
+      })
+      .catch((error) => {
+        const expectedError = error instanceof RoomError;
+        if (!expectedError) {
+          console.error("Unexpected room event error:", error);
+        }
+        const response = {
+          ok: false,
+          error: {
+            code: expectedError ? error.code : "INTERNAL_ERROR",
+            message: expectedError
+              ? error.message
+              : "Something went wrong. Please try again.",
+          },
+        };
+        if (typeof acknowledge === "function") {
+          acknowledge(response);
+        } else {
+          socket.emit("room:error", response.error);
+        }
+      });
   });
 }
 
-function withMove(roomManager, socketId, payload, action, perform) {
-  const room = roomManager.getRoom(payload?.roomCode);
-  const actor = room?.players.find((player) => player.socketId === socketId);
-  const before = room ? captureAnimationState(room) : null;
-  const updatedRoom = perform();
-  return {
-    room: updatedRoom,
-    move: describeMove(updatedRoom, before, actor?.id, action),
-  };
+function withMove(roomManager, payload, socketId, action, perform) {
+  return roomManager.mutate(payload?.roomCode, (manager) => {
+    const room = manager.getRoom(payload?.roomCode);
+    const actor = room?.players.find((player) => player.socketId === socketId);
+    const before = room ? captureAnimationState(room) : null;
+    const updatedRoom = perform(manager);
+    const move = describeMove(updatedRoom, before, actor?.id, action);
+    prepareRoom(updatedRoom, move);
+    return { room: updatedRoom, move };
+  });
+}
+
+function prepareRoom(room, move) {
+  if (move?.steps.length) {
+    room.animationLockUntil = Date.now() + move.steps.length * 600 + 80;
+  }
+
+  const bot = room.players.find((player) => player.isBot);
+  const currentPlayerId = room.game?.players[room.game.currentPlayerIndex]?.id;
+  const botTurn =
+    bot &&
+    room.status === "playing" &&
+    !room.game.winnerId &&
+    !room.players.some((player) => !player.connected && !player.isBot) &&
+    currentPlayerId === bot.id;
+
+  if (!botTurn) {
+    room.botDueAt = null;
+    room.botThinkingAt = null;
+    return;
+  }
+
+  if (!room.botDueAt) {
+    room.botDueAt = Math.max(
+      Date.now() + randomInt(1000, 3001),
+      room.animationLockUntil + 1000,
+    );
+    room.botThinkingAt = room.botDueAt - 1000;
+  }
 }
 
 function captureAnimationState(room) {
@@ -296,37 +327,35 @@ function describeMove(room, before, actorId, action) {
   return { steps };
 }
 
-function emitRoomState(namespace, room, roomManager) {
+function publishRoom(io, roomManager, room, move) {
   for (const player of room.players) {
     if (!player.connected || !player.socketId) {
       continue;
     }
-    const recipient = namespace.sockets.get(player.socketId);
-    recipient?.emit("room:state", roomManager.getSnapshot(room, player.id));
-  }
-}
 
-function emitRoomMove(namespace, room, move) {
-  for (const player of room.players) {
-    if (!player.connected || !player.socketId) {
-      continue;
-    }
-    const steps = move.steps.map((step) => {
-      if (step.type === "play") {
-        return {
-          type: "play",
-          actorIsYou: step.actorId === player.id,
-          card: step.card,
-          calledShape: step.calledShape,
-        };
-      }
-      const recipientIsYou = step.playerId === player.id;
-      return {
-        type: "draw",
-        recipientIsYou,
-        ...(recipientIsYou ? { card: step.card } : {}),
-      };
+    const publicMove = move?.steps.length
+      ? {
+          steps: move.steps.map((step) => {
+            if (step.type === "play") {
+              return {
+                type: "play",
+                actorIsYou: step.actorId === player.id,
+                card: step.card,
+                calledShape: step.calledShape,
+              };
+            }
+            const recipientIsYou = step.playerId === player.id;
+            return {
+              type: "draw",
+              recipientIsYou,
+              ...(recipientIsYou ? { card: step.card } : {}),
+            };
+          }),
+        }
+      : null;
+    io.to(player.socketId).emit("room:state", {
+      ...roomManager.getSnapshot(room, player.id),
+      ...(publicMove ? { move: publicMove } : {}),
     });
-    namespace.sockets.get(player.socketId)?.emit("room:move", { steps });
   }
 }

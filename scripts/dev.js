@@ -12,6 +12,7 @@ const env = {
   HOST: "0.0.0.0",
   PORT: serverPort,
   VITE_PORT: vitePort,
+  VITE_SOCKET_PATH: "/socket.io",
   WHOT_SERVER_URL:
     process.env.WHOT_SERVER_URL ?? `http://${lanAddress}:${serverPort}`,
 };
