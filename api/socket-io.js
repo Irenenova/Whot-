@@ -20,11 +20,15 @@ subscriber.on("error", (error) => {
 await Promise.all([publisher.connect(), subscriber.connect()]);
 
 const server = createServer();
+server.on("upgrade", (req) => console.log("upgrade:", req.url));
+server.on("request", (req) => console.log("request:", req.url));
+
 attachWhotSocketServer({
   httpServer: server,
   roomManager: new RedisRoomManager(publisher),
   adapter: createAdapter(publisher, subscriber, { key: "whot:socket.io" }),
   socketOptions: {
+    path: "/api/socket-io/socket.io",
     transports: ["websocket"],
   },
 });
