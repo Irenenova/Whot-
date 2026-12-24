@@ -7,12 +7,17 @@
       "maxDuration": 300
     }
   },
-  "rewrites": [
+    "rewrites": [
+    {
+      "source": "/api/socket-io/(.*)",
+      "destination": "/api/socket-io"
+    },
     {
       "source": "/room/:roomCode",
       "destination": "/"
     }
   ],
+
   "headers": [
     {
       "source": "/",
