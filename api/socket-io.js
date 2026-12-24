@@ -4,9 +4,9 @@ import { createClient } from "redis";
 import { RedisRoomManager } from "../src/server/redis-room-manager.js";
 import { attachWhotSocketServer } from "../src/server/socket-server.js";
 
-const redisUrl = process.env.UPSTASH_REDIS_URL;
+const redisUrl = process.env.REDIS_URL;
 if (!redisUrl) {
-  throw new Error("UPSTASH_REDIS_URL must be set for the Socket.IO function.");
+  throw new Error("REDIS_URL must be set for the Socket.IO function.");
 }
 
 const publisher = createClient({ url: redisUrl });
