@@ -131,6 +131,56 @@ test("concurrent moves are revalidated after the atomic compare-and-set", async 
   assert.equal(room.game.currentPlayerIndex, 1);
 });
 
+test("personalized result messages survive Redis reloads and reconnects", async () => {
+  const redis = new FakeRedis();
+  let nextId = 0;
+  const managerOptions = {
+    createCode: () => "ABCD23",
+    createId: () => `private-player-${++nextId}`,
+    chooseWinnerMessage: () => "get in joorrr",
+    chooseLoserMessage: () => "Tuff",
+  };
+  const writer = new RedisRoomManager(redis, managerOptions);
+  const created = await writer.createRoom("Ada", "socket-a");
+  const roomCode = created.room.code;
+  let secondPlayerId;
+
+  await writer.mutate(roomCode, (roomManager) => {
+    const result = roomManager.joinRoom(roomCode, "Bea", "socket-b");
+    secondPlayerId = result.playerId;
+    return result;
+  });
+  await writer.mutate(roomCode, (roomManager) => {
+    const room = roomManager.getRoom(roomCode);
+    room.game.players[0].hand = [
+      { id: "circle-3", shape: "circle", number: 3 },
+    ];
+    room.game.discardPile = [{ id: "star-3", shape: "star", number: 3 }];
+    room.game.activeShape = "star";
+    return { room: roomManager.playCard(roomCode, "socket-a", "circle-3") };
+  });
+
+  const reader = new RedisRoomManager(redis, managerOptions);
+  const savedRoom = await reader.getRoom(roomCode);
+  assert.equal(
+    reader.getSnapshot(savedRoom, created.playerId).winMessage,
+    "get in joorrr",
+  );
+  assert.equal(
+    reader.getSnapshot(savedRoom, secondPlayerId).winMessage,
+    "Tuff",
+  );
+
+  await reader.mutate(roomCode, (roomManager) =>
+    roomManager.reconnectRoom(roomCode, secondPlayerId, "socket-b-new"),
+  );
+  const reconnectedRoom = await writer.getRoom(roomCode);
+  assert.equal(
+    writer.getSnapshot(reconnectedRoom, secondPlayerId).winMessage,
+    "Tuff",
+  );
+});
+
 test("disconnected-room expiry is stored as a Redis TTL and removed on reconnect", async () => {
   let now = 1_000;
   const redis = new FakeRedis();

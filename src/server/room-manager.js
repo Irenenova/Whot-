@@ -9,10 +9,15 @@ import {
 import { chooseBotMove } from "../game/bot.js";
 
 const CODE_CHARACTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-export const WIN_MESSAGES = [
+export const WINNER_MESSAGES = [
   "get in joorrr",
   "W's in the chat",
   "let's gooo",
+];
+export const LOSER_MESSAGES = [
+  "Dohh, try again next time",
+  "Seems like u lost",
+  "Tuff",
 ];
 
 export class RoomError extends Error {
@@ -28,14 +33,18 @@ export class RoomManager {
     emptyRoomTtl = 10 * 60 * 1000,
     createId = randomUUID,
     createCode = makeRoomCode,
-    chooseWinMessage = () => WIN_MESSAGES[randomInt(WIN_MESSAGES.length)],
+    chooseWinnerMessage = () =>
+      WINNER_MESSAGES[randomInt(WINNER_MESSAGES.length)],
+    chooseLoserMessage = () =>
+      LOSER_MESSAGES[randomInt(LOSER_MESSAGES.length)],
     now = Date.now,
   } = {}) {
     this.rooms = new Map();
     this.emptyRoomTtl = emptyRoomTtl;
     this.createId = createId;
     this.createCode = createCode;
-    this.chooseWinMessage = chooseWinMessage;
+    this.chooseWinnerMessage = chooseWinnerMessage;
+    this.chooseLoserMessage = chooseLoserMessage;
     this.now = now;
   }
 
@@ -64,7 +73,8 @@ export class RoomManager {
       rematchVotes: new Set(),
       lastCardAnnouncement: null,
       announcementSequence: 0,
-      winMessage: null,
+      winnerMessage: null,
+      loserMessage: null,
       leftPlayerNickname: null,
       animationLockUntil: 0,
       botDueAt: null,
@@ -91,7 +101,8 @@ export class RoomManager {
     room.game = createGame(room.players.map((player) => player.id));
     room.lastCardAnnouncement = null;
     room.announcementSequence = 0;
-    room.winMessage = null;
+    room.winnerMessage = null;
+    room.loserMessage = null;
     room.status = "playing";
     return { room, playerId };
   }
@@ -110,7 +121,8 @@ export class RoomManager {
     room.rematchVotes.clear();
     room.lastCardAnnouncement = null;
     room.announcementSequence = 0;
-    room.winMessage = null;
+    room.winnerMessage = null;
+    room.loserMessage = null;
     room.leftPlayerNickname = null;
     room.status = "playing";
     return { room, playerId: player.id };
@@ -253,7 +265,8 @@ export class RoomManager {
       room.game = createGame(room.players.map((roomPlayer) => roomPlayer.id));
       room.rematchVotes.clear();
       room.lastCardAnnouncement = null;
-      room.winMessage = null;
+      room.winnerMessage = null;
+      room.loserMessage = null;
       room.botDueAt = null;
       room.botThinkingAt = null;
     }
@@ -342,7 +355,10 @@ export class RoomManager {
       youRequestedRematch: room.rematchVotes.has(viewerId),
       winnerNickname:
         room.players.find((player) => player.id === game?.winnerId)?.nickname ?? null,
-      winMessage: room.winMessage,
+      winMessage:
+        game?.winnerId === viewerId
+          ? room.winnerMessage ?? room.winMessage ?? null
+          : room.loserMessage ?? room.winMessage ?? null,
       botThinking: Boolean(
         room.botDueAt !== null &&
           room.botThinkingAt !== null &&
@@ -436,7 +452,8 @@ export class RoomManager {
     ).hand.length;
 
     if (room.game.winnerId) {
-      room.winMessage = this.chooseWinMessage();
+      room.winnerMessage = this.chooseWinnerMessage();
+      room.loserMessage = this.chooseLoserMessage();
       return;
     }
 

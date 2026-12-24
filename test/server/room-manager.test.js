@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   RoomError,
   RoomManager,
-  WIN_MESSAGES,
+  LOSER_MESSAGES,
+  WINNER_MESSAGES,
 } from "../../src/server/room-manager.js";
 
 function makeManager(options = {}) {
@@ -272,9 +273,26 @@ test("last-card announcements increment for each player who reaches one card", (
   assert.equal(secondAnnouncement.id, firstAnnouncement.id + 1);
 });
 
-test("the server chooses one shared win phrase for human and bot wins", () => {
-  const phrase = WIN_MESSAGES[1];
-  const manager = makeManager({ chooseWinMessage: () => phrase });
+test("the server personalizes winner and loser messages and keeps them through reconnects", () => {
+  assert.deepEqual(WINNER_MESSAGES, [
+    "get in joorrr",
+    "W's in the chat",
+    "let's gooo",
+  ]);
+  assert.deepEqual(LOSER_MESSAGES, [
+    "Dohh, try again next time",
+    "Seems like u lost",
+    "Tuff",
+  ]);
+
+  let winnerMessageIndex = 0;
+  let loserMessageIndex = 0;
+  const manager = makeManager({
+    chooseWinnerMessage: () =>
+      WINNER_MESSAGES[winnerMessageIndex++ % WINNER_MESSAGES.length],
+    chooseLoserMessage: () =>
+      LOSER_MESSAGES[loserMessageIndex++ % LOSER_MESSAGES.length],
+  });
   const { room, playerId: firstId } = manager.createRoom("Ada", "socket-a");
   const { playerId: secondId } = manager.joinRoom(room.code, "Bea", "socket-b");
   room.game.players[0].hand = [
@@ -286,10 +304,38 @@ test("the server chooses one shared win phrase for human and bot wins", () => {
   const firstView = manager.getSnapshot(room, firstId);
   const secondView = manager.getSnapshot(room, secondId);
   assert.equal(firstView.winnerNickname, "Ada");
-  assert.equal(firstView.winMessage, phrase);
-  assert.equal(secondView.winMessage, phrase);
+  assert.equal(secondView.winnerNickname, "Ada");
+  assert.equal(firstView.winMessage, "get in joorrr");
+  assert.equal(secondView.winMessage, "Dohh, try again next time");
 
-  const botManager = makeManager({ chooseWinMessage: () => phrase });
+  manager.disconnectSocket("socket-b");
+  manager.reconnectRoom(room.code, secondId, "socket-b-reconnected");
+  assert.equal(
+    manager.getSnapshot(room, secondId).winMessage,
+    "Dohh, try again next time",
+  );
+  assert.equal(winnerMessageIndex, 1);
+  assert.equal(loserMessageIndex, 1);
+
+  manager.requestRematch(room.code, "socket-a");
+  manager.requestRematch(room.code, "socket-b-reconnected");
+  room.game.players[0].hand = [
+    { id: "circle-4", shape: "circle", number: 4 },
+  ];
+  room.game.discardPile = [{ id: "star-4", shape: "star", number: 4 }];
+  manager.playCard(room.code, "socket-a", "circle-4");
+  assert.equal(manager.getSnapshot(room, firstId).winMessage, "W's in the chat");
+  assert.equal(
+    manager.getSnapshot(room, secondId).winMessage,
+    "Seems like u lost",
+  );
+  assert.equal(winnerMessageIndex, 2);
+  assert.equal(loserMessageIndex, 2);
+
+  const botManager = makeManager({
+    chooseWinnerMessage: () => "let's gooo",
+    chooseLoserMessage: () => "Tuff",
+  });
   const { room: botRoom, playerId: humanId } = botManager.createBotRoom(
     "Bea",
     "socket-bot-test",
@@ -303,7 +349,9 @@ test("the server chooses one shared win phrase for human and bot wins", () => {
 
   botManager.playBotTurn(botRoom.code);
   assert.equal(botManager.getSnapshot(botRoom, humanId).winnerNickname, "Whot Bot");
-  assert.equal(botManager.getSnapshot(botRoom, humanId).winMessage, phrase);
+  assert.equal(botManager.getSnapshot(botRoom, humanId).winMessage, "Tuff");
+  assert.equal(botRoom.winnerMessage, "let's gooo");
+  assert.equal(botRoom.loserMessage, "Tuff");
 });
 
 test("the bot also triggers a last-card announcement when its hand reaches one", () => {
